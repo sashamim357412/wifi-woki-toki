@@ -1,3 +1,4 @@
+
 package com.example.hotspotwalkietalkie
 
 import android.app.Notification
@@ -42,6 +43,10 @@ class WalkieTalkieService : Service() {
 
     private var engine: WalkieTalkieEngine? = null
 
+    private var savedGroup = "Public"
+    private var savedPassword = ""
+    private var savedCallsign = Build.MODEL
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -63,39 +68,58 @@ class WalkieTalkieService : Service() {
             }
 
             ACTION_START -> {
+
+                savedGroup = intent.getStringExtra(EXTRA_GROUP) ?: "Public"
+                savedPassword = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
+                savedCallsign = intent.getStringExtra(EXTRA_CALLSIGN) ?: Build.MODEL
+
                 startForeground(
                     NOTIFICATION_ID,
                     createNotification()
                 )
 
                 startEngine(
-                    intent.getStringExtra(EXTRA_GROUP) ?: "Public",
-                    intent.getStringExtra(EXTRA_PASSWORD) ?: "",
-                    intent.getStringExtra(EXTRA_CALLSIGN) ?: Build.MODEL
+                    savedGroup,
+                    savedPassword,
+                    savedCallsign
                 )
             }
 
             ACTION_SET_GROUP -> {
-                val group =
-                    intent.getStringExtra(EXTRA_GROUP) ?: "Public"
 
-                val password =
-                    intent.getStringExtra(EXTRA_PASSWORD) ?: ""
+                savedGroup = intent.getStringExtra(EXTRA_GROUP) ?: "Public"
+                savedPassword = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
 
-                engine?.setGroup(group, password)
+                ensureEngineStarted()
+                engine?.setGroup(savedGroup, savedPassword)
             }
 
             ACTION_PTT_DOWN -> {
-                engine?.startTransmitting()
+
+                ensureEngineStarted()
+
+                try {
+                    engine?.startTransmitting()
+                    sendStatus("Voice transmission started")
+                } catch (e: Exception) {
+                    sendStatus("Microphone error: ${e.message}")
+                }
             }
 
             ACTION_PTT_UP -> {
-                engine?.stopTransmitting()
+                try {
+                    engine?.stopTransmitting()
+                    sendStatus("Voice transmission stopped")
+                } catch (e: Exception) {
+                    sendStatus("Voice stop error: ${e.message}")
+                }
             }
 
             "walkie.SEND_TEXT" -> {
-                val message =
-                    intent.getStringExtra(EXTRA_TEXT).orEmpty()
+
+                ensureEngineStarted()
+
+                val message = intent.getStringExtra(EXTRA_TEXT).orEmpty()
 
                 if (message.isNotBlank()) {
                     engine?.sendTextToPeers(message)
@@ -103,11 +127,11 @@ class WalkieTalkieService : Service() {
             }
 
             "walkie.SEND_IMAGE" -> {
-                val bytes =
-                    intent.getByteArrayExtra("image_bytes")
 
-                val path =
-                    intent.getStringExtra("preview_path")
+                ensureEngineStarted()
+
+                val bytes = intent.getByteArrayExtra("image_bytes")
+                val path = intent.getStringExtra("preview_path")
 
                 if (bytes != null && path != null) {
                     engine?.sendImageToPeers(bytes, path)
@@ -115,6 +139,7 @@ class WalkieTalkieService : Service() {
             }
 
             "walkie.SCAN_GROUPS" -> {
+                ensureEngineStarted()
                 sendScannedGroups()
             }
         }
@@ -122,28 +147,21 @@ class WalkieTalkieService : Service() {
         return START_STICKY
     }
 
-    private fun sendScannedGroups() {
+    private fun ensureEngineStarted() {
 
-        val groups = engine?.getScannedGroups().orEmpty()
+        if (engine == null) {
 
-        val array = JSONArray()
+            startForeground(
+                NOTIFICATION_ID,
+                createNotification()
+            )
 
-        groups.forEach { group ->
-            array.put(
-                JSONObject().apply {
-                    put("name", group.name)
-                    put("locked", group.isLocked)
-                }
+            startEngine(
+                savedGroup,
+                savedPassword,
+                savedCallsign
             )
         }
-
-        // MainActivity সরাসরি JSONArray পড়ে
-        val broadcastIntent = Intent(EVENT_GROUPS).apply {
-            setPackage(packageName)
-            putExtra(EXTRA_JSON, array.toString())
-        }
-
-        sendBroadcast(broadcastIntent)
     }
 
     private fun startEngine(
@@ -193,12 +211,7 @@ class WalkieTalkieService : Service() {
                 },
 
                 onStatus = { status ->
-                    sendEvent(
-                        EVENT_STATUS,
-                        JSONObject().apply {
-                            put(EXTRA_TEXT, status)
-                        }
-                    )
+                    sendStatus(status)
                 }
             )
 
@@ -209,10 +222,44 @@ class WalkieTalkieService : Service() {
         engine?.setGroup(group, password)
     }
 
+    private fun sendScannedGroups() {
+
+        val groups = engine?.getScannedGroups().orEmpty()
+
+        val array = JSONArray()
+
+        groups.forEach { group ->
+            array.put(
+                JSONObject().apply {
+                    put("name", group.name)
+                    put("locked", group.isLocked)
+                }
+            )
+        }
+
+        val broadcastIntent = Intent(EVENT_GROUPS).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_JSON, array.toString())
+        }
+
+        sendBroadcast(broadcastIntent)
+    }
+
+    private fun sendStatus(status: String) {
+
+        sendEvent(
+            EVENT_STATUS,
+            JSONObject().apply {
+                put(EXTRA_TEXT, status)
+            }
+        )
+    }
+
     private fun sendEvent(
         action: String,
         data: JSONObject
     ) {
+
         val intent = Intent(action).apply {
             setPackage(packageName)
             putExtra(EXTRA_JSON, data.toString())
@@ -258,7 +305,7 @@ class WalkieTalkieService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Hotspot Walkie-Talkie")
+            .setContentTitle("WiFi Walkie Talkie")
             .setContentText("Local voice service is running")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
