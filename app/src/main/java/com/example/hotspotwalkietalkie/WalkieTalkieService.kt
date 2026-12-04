@@ -1,3 +1,4 @@
+
 package com.example.hotspotwalkietalkie
 
 import android.app.Notification
@@ -69,8 +70,7 @@ class WalkieTalkieService : Service() {
                 startEngine(
                     intent.getStringExtra(EXTRA_GROUP) ?: "Public",
                     intent.getStringExtra(EXTRA_PASSWORD) ?: "",
-                    intent.getStringExtra(EXTRA_CALLSIGN)
-                        ?: Build.MODEL
+                    intent.getStringExtra(EXTRA_CALLSIGN) ?: Build.MODEL
                 )
             }
 
@@ -90,6 +90,42 @@ class WalkieTalkieService : Service() {
 
             ACTION_PTT_UP -> {
                 engine?.stopTransmitting()
+            }
+
+            "walkie.SEND_TEXT" -> {
+                val message = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+                engine?.sendTextToPeers(message)
+            }
+
+            "walkie.SEND_IMAGE" -> {
+                val bytes = intent.getByteArrayExtra("image_bytes")
+                val path = intent.getStringExtra("preview_path")
+
+                if (bytes != null && path != null) {
+                    engine?.sendImageToPeers(bytes, path)
+                }
+            }
+
+            "walkie.SCAN_GROUPS" -> {
+                val groups = engine?.getScannedGroups().orEmpty()
+
+                val array = org.json.JSONArray()
+
+                groups.forEach { group ->
+                    array.put(
+                        JSONObject().apply {
+                            put("name", group.name)
+                            put("locked", group.isLocked)
+                        }
+                    )
+                }
+
+                sendEvent(
+                    "walkie.EVENT_GROUPS",
+                    JSONObject().apply {
+                        put("groups", array)
+                    }
+                )
             }
         }
 
@@ -132,14 +168,14 @@ class WalkieTalkieService : Service() {
                         JSONObject().apply {
                             put("sender", message.sender)
                             put("text", message.text ?: "")
-                            put("image", message.imagePath ?: "")
-                            put("time", message.timestamp)
+                            put("imagePath", message.imagePath ?: "")
+                            put("timestamp", message.timestamp)
                         }
                     )
                 },
 
                 onGroupsUpdate = {
-                    // Groups are available through the engine.
+                    // Group discovery update
                 },
 
                 onStatus = { status ->
