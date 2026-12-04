@@ -1,4 +1,3 @@
-
 package com.example.hotspotwalkietalkie
 
 import android.app.Notification
@@ -10,6 +9,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
 import org.json.JSONObject
 
 class WalkieTalkieService : Service() {
@@ -25,6 +25,7 @@ class WalkieTalkieService : Service() {
         const val EVENT_MESSAGE = "walkie.EVENT_MESSAGE"
         const val EVENT_SPEAKER = "walkie.EVENT_SPEAKER"
         const val EVENT_PEERS = "walkie.EVENT_PEERS"
+        const val EVENT_GROUPS = "walkie.EVENT_GROUPS"
 
         const val EXTRA_GROUP = "group"
         const val EXTRA_PASSWORD = "password"
@@ -93,13 +94,20 @@ class WalkieTalkieService : Service() {
             }
 
             "walkie.SEND_TEXT" -> {
-                val message = intent.getStringExtra(EXTRA_TEXT).orEmpty()
-                engine?.sendTextToPeers(message)
+                val message =
+                    intent.getStringExtra(EXTRA_TEXT).orEmpty()
+
+                if (message.isNotBlank()) {
+                    engine?.sendTextToPeers(message)
+                }
             }
 
             "walkie.SEND_IMAGE" -> {
-                val bytes = intent.getByteArrayExtra("image_bytes")
-                val path = intent.getStringExtra("preview_path")
+                val bytes =
+                    intent.getByteArrayExtra("image_bytes")
+
+                val path =
+                    intent.getStringExtra("preview_path")
 
                 if (bytes != null && path != null) {
                     engine?.sendImageToPeers(bytes, path)
@@ -107,29 +115,35 @@ class WalkieTalkieService : Service() {
             }
 
             "walkie.SCAN_GROUPS" -> {
-                val groups = engine?.getScannedGroups().orEmpty()
-
-                val array = org.json.JSONArray()
-
-                groups.forEach { group ->
-                    array.put(
-                        JSONObject().apply {
-                            put("name", group.name)
-                            put("locked", group.isLocked)
-                        }
-                    )
-                }
-
-                sendEvent(
-                    "walkie.EVENT_GROUPS",
-                    JSONObject().apply {
-                        put("groups", array)
-                    }
-                )
+                sendScannedGroups()
             }
         }
 
         return START_STICKY
+    }
+
+    private fun sendScannedGroups() {
+
+        val groups = engine?.getScannedGroups().orEmpty()
+
+        val array = JSONArray()
+
+        groups.forEach { group ->
+            array.put(
+                JSONObject().apply {
+                    put("name", group.name)
+                    put("locked", group.isLocked)
+                }
+            )
+        }
+
+        // MainActivity সরাসরি JSONArray পড়ে
+        val broadcastIntent = Intent(EVENT_GROUPS).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_JSON, array.toString())
+        }
+
+        sendBroadcast(broadcastIntent)
     }
 
     private fun startEngine(
