@@ -4,219 +4,362 @@ package com.example.hotspotwalkietalkie
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.MediaStore
-import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
-import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.util.UUID
 
 class MainActivity : Activity() {
 
-    private lateinit var engine: WalkieTalkieEngine
+    companion object {
+        private const val REQUEST_AUDIO = 100
+        private const val REQUEST_IMAGE = 101
+
+        private const val PREFS = "walkie_preferences"
+        private const val HISTORY_KEY = "message_history"
+
+        private const val SERVICE_SEND_TEXT = "walkie.SEND_TEXT"
+        private const val SERVICE_SEND_IMAGE = "walkie.SEND_IMAGE"
+
+        private const val SERVICE_EVENT_GROUPS = "walkie.EVENT_GROUPS"
+
+        private const val EXTRA_IMAGE_BYTES = "image_bytes"
+        private const val EXTRA_PREVIEW_PATH = "preview_path"
+    }
+
+    private lateinit var tvNetworkInfo: TextView
+    private lateinit var tvStatus: TextView
+    private lateinit var rvMessages: RecyclerView
+
+    private lateinit var btnScanGroups: Button
+    private lateinit var btnCreateGroup: Button
+    private lateinit var btnSetCallsign: Button
+    private lateinit var btnSendText: Button
+    private lateinit var btnSendImage: Button
+    private lateinit var btnPtt: Button
+    private lateinit var etMessage: EditText
+
+    private lateinit var preferences: SharedPreferences
     private lateinit var adapter: ChatAdapter
 
     private val messages = mutableListOf<ChatMessage>()
 
-    private lateinit var tvNetworkInfo: TextView
-    private lateinit var tvStatus: TextView
-
-    private lateinit var prefs: android.content.SharedPreferences
-
     private var currentGroup = "Public"
     private var currentPassword = ""
 
-    private val imageRequest = 410
-    private val audioPermissionRequest = 411
+    private var callsign = Build.MODEL.replace("|", "_")
+
+    private var isPttPressed = false
+    private var receiverRegistered = false
+
+    private val ownedGroups = mutableSetOf<String>()
+
+    private val groupPasswords = mutableMapOf<String, String>()
+
+    private val discoveredGroups = mutableListOf<GroupInfo>()
+
+    private val serviceReceiver = object : BroadcastReceiver() {
+
+        override fun onReceive(context: Context?, intent: Intent?) {
+
+            if (intent == null) return
+
+            when (intent.action) {
+
+                WalkieTalkieService.EVENT_STATUS -> {
+
+                    val status = intent.getStringExtra(
+                        WalkieTalkieService.EXTRA_TEXT
+                    ) ?: "Ready"
+
+                    runOnUiThread {
+                        tvStatus.text = status
+                    }
+                }
+
+                WalkieTalkieService.EVENT_MESSAGE -> {
+
+                    val jsonText = intent.getStringExtra(
+                        WalkieTalkieService.EXTRA_JSON
+                    ) ?: return
+
+                    try {
+
+                        val json = JSONObject(jsonText)
+
+                        val message = ChatMessage(
+                            sender = json.optString("sender", "Unknown"),
+                            text = json.optString("text").ifBlank {
+                                null
+                            },
+                            imagePath = json.optString("imagePath").ifBlank {
+                                null
+                            },
+                            timestamp = json.optLong(
+                                "timestamp",
+                                System.currentTimeMillis()
+                            )
+                        )
+
+                        runOnUiThread {
+                            addMessage(message)
+                        }
+
+                    } catch (_: Exception) {
+                    }
+                }
+
+                WalkieTalkieService.EVENT_PEERS -> {
+
+                    val count = intent.getIntExtra(
+                        WalkieTalkieService.EXTRA_COUNT,
+                        0
+                    )
+
+                    runOnUiThread {
+                        tvNetworkInfo.text =
+                            "Group: $currentGroup  |  Connected: $count"
+                    }
+                }
+
+                WalkieTalkieService.EVENT_SPEAKER -> {
+
+                    val receiving = intent.getBooleanExtra(
+                        WalkieTalkieService.EXTRA_RECEIVING,
+                        false
+                    )
+
+                    val sender = intent.getStringExtra(
+                        WalkieTalkieService.EXTRA_SENDER
+                    )
+
+                    runOnUiThread {
+
+                        if (receiving) {
+                            tvStatus.text = "Receiving voice from $sender"
+                        } else {
+                            tvStatus.text = "Ready"
+                        }
+                    }
+                }
+
+                SERVICE_EVENT_GROUPS -> {
+
+                    val jsonText = intent.getStringExtra(
+                        WalkieTalkieService.EXTRA_JSON
+                    ) ?: return
+
+                    try {
+
+                        val array = JSONArray(jsonText)
+
+                        discoveredGroups.clear()
+
+                        for (i in 0 until array.length()) {
+
+                            val item = array.getJSONObject(i)
+
+                            discoveredGroups.add(
+                                GroupInfo(
+                                    name = item.optString("name"),
+                                    isLocked = item.optBoolean("locked")
+                                )
+                            )
+                        }
+
+                        runOnUiThread {
+                            showScannedGroups()
+                        }
+
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setContentView(R.layout.activity_main)
 
-        prefs = getSharedPreferences(
-            "walkie_preferences",
-            MODE_PRIVATE
+        preferences = getSharedPreferences(
+            PREFS,
+            Context.MODE_PRIVATE
         )
 
-        currentGroup = prefs.getString(
+        initializeViews()
+        loadSettings()
+        setupRecyclerView()
+        setupButtons()
+        registerServiceReceiver()
+        loadHistory()
+        startWalkieService()
+
+        checkAudioPermission()
+    }
+
+    private fun initializeViews() {
+
+        tvNetworkInfo = findViewById(R.id.tvNetworkInfo)
+        tvStatus = findViewById(R.id.tvStatus)
+        rvMessages = findViewById(R.id.rvMessages)
+
+        btnScanGroups = findViewById(R.id.btnScanGroups)
+        btnCreateGroup = findViewById(R.id.btnCreateGroup)
+        btnSetCallsign = findViewById(R.id.btnSetCallsign)
+
+        btnSendText = findViewById(R.id.btnSendText)
+        btnSendImage = findViewById(R.id.btnSendImage)
+        btnPtt = findViewById(R.id.btnPtt)
+
+        etMessage = findViewById(R.id.etMessage)
+    }
+
+    private fun loadSettings() {
+
+        currentGroup = preferences.getString(
             "current_group",
             "Public"
         ) ?: "Public"
 
-        currentPassword = prefs.getString(
-            "group_password_$currentGroup",
+        currentPassword = preferences.getString(
+            "current_password",
             ""
         ) ?: ""
 
-        tvNetworkInfo = findViewById(R.id.tvNetworkInfo)
-        tvStatus = findViewById(R.id.tvStatus)
+        callsign = preferences.getString(
+            "callsign",
+            Build.MODEL.replace("|", "_")
+        ) ?: Build.MODEL
 
-        val list = findViewById<RecyclerView>(
-            R.id.rvMessages
+        ownedGroups.addAll(
+            preferences.getStringSet(
+                "owned_groups",
+                emptySet()
+            ) ?: emptySet()
         )
+
+        val savedPasswords = preferences.getString(
+            "group_passwords",
+            "{}"
+        ) ?: "{}"
+
+        try {
+
+            val json = JSONObject(savedPasswords)
+
+            val keys = json.keys()
+
+            while (keys.hasNext()) {
+
+                val key = keys.next()
+
+                groupPasswords[key] = json.optString(key)
+            }
+
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun saveSettings() {
+
+        val passwordJson = JSONObject()
+
+        for ((name, password) in groupPasswords) {
+            passwordJson.put(name, password)
+        }
+
+        preferences.edit()
+            .putString("current_group", currentGroup)
+            .putString("current_password", currentPassword)
+            .putString("callsign", callsign)
+            .putStringSet("owned_groups", ownedGroups.toSet())
+            .putString("group_passwords", passwordJson.toString())
+            .apply()
+    }
+
+    private fun setupRecyclerView() {
 
         adapter = ChatAdapter(messages) { path ->
             showImage(path)
         }
 
-        list.layoutManager = LinearLayoutManager(this).apply {
+        rvMessages.layoutManager = LinearLayoutManager(this).apply {
             stackFromEnd = true
         }
 
-        list.adapter = adapter
+        rvMessages.adapter = adapter
+    }
 
-        loadHistory()
+    private fun setupButtons() {
 
-        // Initialize network engine
-
-        engine = WalkieTalkieEngine(
-            applicationContext,
-
-            onSpeakerState = { receiving, speaker ->
-                runOnUiThread {
-                    if (receiving) {
-                        tvStatus.text =
-                            "Receiving voice from $speaker"
-                    }
-                }
-            },
-
-            onPeersUpdate = { count ->
-                runOnUiThread {
-                    updateHeader(count)
-                }
-            },
-
-            onNewMessage = { message ->
-                runOnUiThread {
-                    adapter.addMessage(message)
-
-                    list.scrollToPosition(
-                        adapter.itemCount - 1
-                    )
-
-                    saveHistory()
-                }
-            },
-
-            onGroupsUpdate = {
-                runOnUiThread {
-                    // Group list refreshed on scan
-                }
-            },
-
-            onStatus = { status ->
-                runOnUiThread {
-                    tvStatus.text = status
-                }
-            }
-        )
-
-        engine.callsign = prefs.getString(
-            "callsign",
-            Build.MODEL
-        ) ?: Build.MODEL
-
-        engine.start()
-
-        engine.setGroup(
-            currentGroup,
-            currentPassword
-        )
-
-        updateHeader(0)
-
-        // Group menu
-
-        tvNetworkInfo.setOnClickListener {
-            showCurrentGroupMenu()
-        }
-
-        // Scan groups
-
-        findViewById<Button>(
-            R.id.btnScanGroups
-        ).setOnClickListener {
+        btnScanGroups.setOnClickListener {
             scanGroups()
         }
 
-        // Create group
-
-        findViewById<Button>(
-            R.id.btnCreateGroup
-        ).setOnClickListener {
-            showGroupDialog(null, true)
+        btnCreateGroup.setOnClickListener {
+            showCreateGroupDialog()
         }
 
-        // Set display name
-
-        findViewById<Button>(
-            R.id.btnSetCallsign
-        ).setOnClickListener {
+        btnSetCallsign.setOnClickListener {
             showCallsignDialog()
         }
 
-        // Send text
-
-        findViewById<Button>(
-            R.id.btnSendText
-        ).setOnClickListener {
+        btnSendText.setOnClickListener {
             sendText()
         }
 
-        // Send image
-
-        findViewById<View>(
-            R.id.btnSendImage
-        ).setOnClickListener {
+        btnSendImage.setOnClickListener {
             chooseImage()
         }
 
-        // Push to talk
-
-        findViewById<Button>(
-            R.id.btnPtt
-        ).setOnTouchListener { view, event ->
+        btnPtt.setOnTouchListener { view, event ->
 
             when (event.action) {
 
                 MotionEvent.ACTION_DOWN -> {
 
-                    if (hasAudioPermission()) {
+                    if (!hasAudioPermission()) {
+                        checkAudioPermission()
+                        return@setOnTouchListener true
+                    }
 
-                        engine.startTransmitting()
+                    if (!isPttPressed) {
 
-                        view.setBackgroundResource(
-                            R.drawable.ptt_button_active
-                        )
+                        isPttPressed = true
 
-                        tvStatus.text = "Transmitting..."
-
-                    } else {
-
-                        ActivityCompat.requestPermissions(
+                        val intent = Intent(
                             this,
-                            arrayOf(Manifest.permission.RECORD_AUDIO),
-                            audioPermissionRequest
-                        )
+                            WalkieTalkieService::class.java
+                        ).apply {
+                            action = WalkieTalkieService.ACTION_PTT_DOWN
+                        }
+
+                        startService(intent)
+
+                        btnPtt.text = "SPEAKING..."
                     }
 
                     true
@@ -225,23 +368,132 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_UP,
                 MotionEvent.ACTION_CANCEL -> {
 
-                    engine.stopTransmitting()
-
-                    view.setBackgroundResource(
-                        R.drawable.ptt_button_idle
-                    )
-
-                    tvStatus.text = "Ready - Wi-Fi/LAN"
+                    releasePtt()
 
                     true
                 }
 
-                else -> true
+                else -> false
+            }
+        }
+
+        btnPtt.setOnClickListener {
+            if (!hasAudioPermission()) {
+                checkAudioPermission()
             }
         }
     }
 
-    // Audio permission
+    private fun registerServiceReceiver() {
+
+        val filter = IntentFilter().apply {
+
+            addAction(WalkieTalkieService.EVENT_STATUS)
+            addAction(WalkieTalkieService.EVENT_MESSAGE)
+            addAction(WalkieTalkieService.EVENT_SPEAKER)
+            addAction(WalkieTalkieService.EVENT_PEERS)
+
+            addAction(SERVICE_EVENT_GROUPS)
+        }
+
+        registerReceiver(serviceReceiver, filter)
+
+        receiverRegistered = true
+    }
+
+    private fun startWalkieService() {
+
+        val intent = Intent(
+            this,
+            WalkieTalkieService::class.java
+        ).apply {
+
+            action = WalkieTalkieService.ACTION_START
+
+            putExtra(
+                WalkieTalkieService.EXTRA_GROUP,
+                currentGroup
+            )
+
+            putExtra(
+                WalkieTalkieService.EXTRA_PASSWORD,
+                currentPassword
+            )
+
+            putExtra(
+                WalkieTalkieService.EXTRA_CALLSIGN,
+                callsign
+            )
+        }
+
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+
+        tvNetworkInfo.text =
+            "Group: $currentGroup  |  Connected: 0"
+    }
+
+    private fun setServiceGroup() {
+
+        val intent = Intent(
+            this,
+            WalkieTalkieService::class.java
+        ).apply {
+
+            action = WalkieTalkieService.ACTION_SET_GROUP
+
+            putExtra(
+                WalkieTalkieService.EXTRA_GROUP,
+                currentGroup
+            )
+
+            putExtra(
+                WalkieTalkieService.EXTRA_PASSWORD,
+                currentPassword
+            )
+        }
+
+        startService(intent)
+
+        tvNetworkInfo.text =
+            "Group: $currentGroup  |  Connected: 0"
+
+        saveSettings()
+    }
+
+    private fun releasePtt() {
+
+        if (!isPttPressed) return
+
+        isPttPressed = false
+
+        val intent = Intent(
+            this,
+            WalkieTalkieService::class.java
+        ).apply {
+            action = WalkieTalkieService.ACTION_PTT_UP
+        }
+
+        startService(intent)
+
+        btnPtt.text = "HOLD TO TALK"
+    }
+
+    private fun checkAudioPermission() {
+
+        if (Build.VERSION.SDK_INT >= 23 &&
+            !hasAudioPermission()
+        ) {
+
+            requestPermissions(
+                arrayOf(Manifest.permission.RECORD_AUDIO),
+                REQUEST_AUDIO
+            )
+        }
+    }
 
     private fun hasAudioPermission(): Boolean {
 
@@ -252,375 +504,68 @@ class MainActivity : Activity() {
             ) == PackageManager.PERMISSION_GRANTED
     }
 
-    // Send text message
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+
+        super.onRequestPermissionsResult(
+            requestCode,
+            permissions,
+            grantResults
+        )
+
+        if (requestCode == REQUEST_AUDIO) {
+
+            if (grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            ) {
+
+                Toast.makeText(
+                    this,
+                    "Microphone permission granted",
+                    Toast.LENGTH_SHORT
+                ).show()
+
+            } else {
+
+                Toast.makeText(
+                    this,
+                    "Microphone permission is required for voice",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
 
     private fun sendText() {
 
-        val edit = findViewById<EditText>(
-            R.id.etMessage
-        )
+        val text = etMessage.text.toString().trim()
 
-        val text = edit.text.toString().trim()
+        if (text.isBlank()) return
 
-        if (text.isEmpty()) return
-
-        engine.sendTextToPeers(text)
-
-        edit.text.clear()
-    }
-
-    // Update group information
-
-    private fun updateHeader(nodes: Int) {
-
-        val lockStatus =
-            if (currentPassword.isBlank()) {
-                "Open"
-            } else {
-                "Locked"
-            }
-
-        tvNetworkInfo.text =
-            "#$currentGroup ($lockStatus) | Nodes: $nodes"
-    }
-
-    // Group menu
-
-    private fun showCurrentGroupMenu() {
-
-        val options = arrayOf(
-            "Create a group",
-            "Scan nearby groups",
-            "Load saved messages",
-            "Delete current private group"
-        )
-
-        AlertDialog.Builder(this)
-            .setTitle("Group: #$currentGroup")
-            .setItems(options) { _, which ->
-
-                when (which) {
-
-                    0 -> showGroupDialog(null, true)
-
-                    1 -> scanGroups()
-
-                    2 -> loadHistory(true)
-
-                    3 -> deleteCurrentGroup()
-                }
-
-            }
-            .show()
-    }
-
-    // Create or join group
-
-    private fun showGroupDialog(
-        fixedName: String?,
-        create: Boolean
-    ) {
-
-        val box = android.widget.LinearLayout(this).apply {
-            orientation =
-                android.widget.LinearLayout.VERTICAL
-
-            setPadding(24, 8, 24, 0)
-        }
-
-        val name = EditText(this).apply {
-
-            hint = "Group name"
-
-            setText(fixedName ?: "")
-
-            isEnabled = fixedName == null
-        }
-
-        val password = EditText(this).apply {
-
-            hint = "Password (leave empty for Open)"
-
-            inputType =
-                android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-
-        box.addView(name)
-        box.addView(password)
-
-        AlertDialog.Builder(this)
-            .setTitle(
-                if (create) "Create group"
-                else "Join group"
-            )
-            .setView(box)
-
-            .setPositiveButton(
-                if (create) "Create" else "Join"
-            ) { _, _ ->
-
-                val group =
-                    (fixedName ?: name.text.toString())
-                        .trim()
-
-                val pass = password.text.toString()
-
-                if (group.isBlank()) {
-
-                    Toast.makeText(
-                        this,
-                        "Enter a group name",
-                        Toast.LENGTH_SHORT
-                    ).show()
-
-                    return@setPositiveButton
-                }
-
-                if (!create && fixedName != null) {
-
-                    val selected =
-                        engine.getScannedGroups()
-                            .firstOrNull {
-                                it.name == fixedName
-                            }
-
-                    if (selected?.isLocked == true &&
-                        pass.isBlank()
-                    ) {
-
-                        Toast.makeText(
-                            this,
-                            "This group requires a password",
-                            Toast.LENGTH_SHORT
-                        ).show()
-
-                        return@setPositiveButton
-                    }
-
-                    if (selected?.isLocked == false &&
-                        pass.isNotBlank()
-                    ) {
-
-                        Toast.makeText(
-                            this,
-                            "This is an Open group",
-                            Toast.LENGTH_SHORT
-                        ).show()
-
-                        return@setPositiveButton
-                    }
-                }
-
-                switchGroup(group, pass, create)
-            }
-
-            .setNegativeButton("Cancel", null)
-
-            .show()
-    }
-
-    // Switch group
-
-    private fun switchGroup(
-        group: String,
-        pass: String,
-        create: Boolean
-    ) {
-
-        currentGroup = group
-        currentPassword = pass
-
-        prefs.edit()
-            .putString("current_group", group)
-            .putString("group_password_$group", pass)
-            .apply()
-
-        if (create) {
-
-            prefs.edit()
-                .putString(
-                    "owner_$group",
-                    deviceId()
-                )
-                .apply()
-        }
-
-        engine.setGroup(group, pass)
-
-        messages.clear()
-
-        loadHistory()
-
-        adapter.notifyDataSetChanged()
-
-        updateHeader(0)
-
-        Toast.makeText(
+        val intent = Intent(
             this,
-            if (create) "Created #$group"
-            else "Joined #$group",
-            Toast.LENGTH_SHORT
-        ).show()
-    }
+            WalkieTalkieService::class.java
+        ).apply {
 
-    // Scan nearby groups
+            action = SERVICE_SEND_TEXT
 
-    private fun scanGroups() {
-
-        val found = engine.getScannedGroups()
-
-        if (found.isEmpty()) {
-
-            AlertDialog.Builder(this)
-                .setTitle("Nearby groups")
-                .setMessage(
-                    "No groups found. Connect both phones " +
-                    "to the same Wi-Fi or hotspot and try again."
-                )
-                .setPositiveButton("Scan again") { _, _ ->
-
-                    engine.setGroup(
-                        currentGroup,
-                        currentPassword
-                    )
-
-                    tvStatus.text =
-                        "Scanning local network..."
-                }
-                .setNegativeButton("Close", null)
-                .show()
-
-            return
-        }
-
-        val labels = found.map {
-
-            "#${it.name} " +
-                if (it.isLocked) "Locked"
-                else "Open"
-        }.toTypedArray()
-
-        AlertDialog.Builder(this)
-            .setTitle("Nearby groups")
-            .setItems(labels) { _, which ->
-
-                showGroupDialog(
-                    found[which].name,
-                    false
-                )
-            }
-            .show()
-    }
-
-    // Change display name
-
-    private fun showCallsignDialog() {
-
-        val edit = EditText(this).apply {
-
-            setText(engine.callsign)
-
-            hint = "Display name"
-        }
-
-        AlertDialog.Builder(this)
-            .setTitle("Your display name")
-            .setView(edit)
-
-            .setPositiveButton("Save") { _, _ ->
-
-                val value =
-                    edit.text.toString()
-                        .trim()
-                        .take(24)
-
-                if (value.isNotBlank()) {
-
-                    engine.callsign = value
-
-                    prefs.edit()
-                        .putString("callsign", value)
-                        .apply()
-                }
-            }
-
-            .setNegativeButton("Cancel", null)
-
-            .show()
-    }
-
-    // Delete private group
-
-    private fun deleteCurrentGroup() {
-
-        val owner = prefs.getString(
-            "owner_$currentGroup",
-            null
-        )
-
-        if (currentGroup == "Public" ||
-            owner != deviceId()
-        ) {
-
-            Toast.makeText(
-                this,
-                "Only the creator can delete this group",
-                Toast.LENGTH_LONG
-            ).show()
-
-            return
-        }
-
-        AlertDialog.Builder(this)
-            .setTitle("Delete #$currentGroup?")
-            .setMessage(
-                "This removes saved data on this phone only."
+            putExtra(
+                WalkieTalkieService.EXTRA_TEXT,
+                text
             )
+        }
 
-            .setPositiveButton("Delete") { _, _ ->
+        startService(intent)
 
-                prefs.edit()
-                    .remove("owner_$currentGroup")
-                    .remove("history_$currentGroup")
-                    .remove("group_password_$currentGroup")
-                    .apply()
-
-                switchGroup("Public", "", false)
-            }
-
-            .setNegativeButton("Cancel", null)
-
-            .show()
+        etMessage.text.clear()
     }
-
-    // Permanent device ID
-
-    private fun deviceId(): String {
-
-        val existing = prefs.getString(
-            "device_id",
-            null
-        )
-
-        if (existing != null) return existing
-
-        val id = UUID.randomUUID().toString()
-
-        prefs.edit()
-            .putString("device_id", id)
-            .apply()
-
-        return id
-    }
-
-    // Select image
 
     private fun chooseImage() {
 
-        val intent = Intent(
-            Intent.ACTION_OPEN_DOCUMENT
-        ).apply {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
 
             addCategory(Intent.CATEGORY_OPENABLE)
 
@@ -629,13 +574,11 @@ class MainActivity : Activity() {
 
         startActivityForResult(
             intent,
-            imageRequest
+            REQUEST_IMAGE
         )
     }
 
-    // Receive selected image
-
-    @Deprecated("Legacy callback for API 23 compatibility")
+    @Deprecated("Deprecated by Android; kept for API 22 compatibility")
     override fun onActivityResult(
         requestCode: Int,
         resultCode: Int,
@@ -648,225 +591,515 @@ class MainActivity : Activity() {
             data
         )
 
-        if (requestCode != imageRequest ||
-            resultCode != RESULT_OK
-        ) return
+        if (requestCode == REQUEST_IMAGE &&
+            resultCode == RESULT_OK
+        ) {
 
-        val uri = data?.data ?: return
+            val uri = data?.data ?: return
 
-        try {
-
-            val input =
-                contentResolver.openInputStream(uri)
-                    ?: return
-
-            val bitmap = BitmapFactory.decodeStream(input)
-
-            input.close()
-
-            if (bitmap == null) {
-                throw IllegalArgumentException(
-                    "Unsupported image"
-                )
-            }
-
-            val maxSide = 1280
-
-            val scale = minOf(
-                1f,
-                maxSide.toFloat() /
-                    maxOf(bitmap.width, bitmap.height)
-            )
-
-            // Corrected Bitmap scaling method
-
-            val resized: Bitmap =
-                if (scale < 1f) {
-
-                    Bitmap.createScaledBitmap(
-                        bitmap,
-                        (bitmap.width * scale).toInt(),
-                        (bitmap.height * scale).toInt(),
-                        true
-                    )
-
-                } else {
-                    bitmap
-                }
-
-            val file = File(
-                cacheDir,
-                "sent_${System.currentTimeMillis()}.jpg"
-            )
-
-            FileOutputStream(file).use {
-
-                resized.compress(
-                    Bitmap.CompressFormat.JPEG,
-                    72,
-                    it
-                )
-            }
-
-            val bytes = file.readBytes()
-
-            if (bytes.size > 2_000_000) {
-
-                Toast.makeText(
-                    this,
-                    "Image is too large",
-                    Toast.LENGTH_LONG
-                ).show()
-
-                return
-            }
-
-            engine.sendImageToPeers(
-                bytes,
-                file.absolutePath
-            )
-
-        } catch (e: Exception) {
-
-            Log.e(
-                "HotspotWalkie",
-                "Image selection failed",
-                e
-            )
-
-            Toast.makeText(
-                this,
-                "Could not load image: ${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
+            sendSelectedImage(uri)
         }
     }
 
-    // Display image
+    private fun sendSelectedImage(uri: Uri) {
+
+        Thread {
+
+            try {
+
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open image")
+
+                val original = input.use {
+                    BitmapFactory.decodeStream(it)
+                } ?: throw IllegalStateException("Invalid image")
+
+                val maxSide = 1280
+
+                val scale = minOf(
+                    1f,
+                    maxSide.toFloat() /
+                        maxOf(original.width, original.height)
+                )
+
+                val width = (original.width * scale).toInt()
+                    .coerceAtLeast(1)
+
+                val height = (original.height * scale).toInt()
+                    .coerceAtLeast(1)
+
+                val bitmap = if (scale < 1f) {
+                    Bitmap.createScaledBitmap(
+                        original,
+                        width,
+                        height,
+                        true
+                    )
+                } else {
+                    original
+                }
+
+                val output = ByteArrayOutputStream()
+
+                bitmap.compress(
+                    Bitmap.CompressFormat.JPEG,
+                    72,
+                    output
+                )
+
+                if (bitmap !== original) {
+                    bitmap.recycle()
+                }
+
+                if (original !== bitmap) {
+                    original.recycle()
+                }
+
+                val bytes = output.toByteArray()
+
+                if (bytes.size > 2 * 1024 * 1024) {
+                    throw IllegalStateException(
+                        "Image is larger than 2 MB"
+                    )
+                }
+
+                val previewFile = File(
+                    cacheDir,
+                    "sent_${System.currentTimeMillis()}.jpg"
+                )
+
+                previewFile.writeBytes(bytes)
+
+                val intent = Intent(
+                    this,
+                    WalkieTalkieService::class.java
+                ).apply {
+
+                    action = SERVICE_SEND_IMAGE
+
+                    putExtra(
+                        EXTRA_IMAGE_BYTES,
+                        bytes
+                    )
+
+                    putExtra(
+                        EXTRA_PREVIEW_PATH,
+                        previewFile.absolutePath
+                    )
+                }
+
+                runOnUiThread {
+                    startService(intent)
+                    Toast.makeText(
+                        this,
+                        "Sending image...",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+
+            } catch (e: Exception) {
+
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "Image error: ${e.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+
+        }.start()
+    }
+
+    private fun scanGroups() {
+
+        discoveredGroups.clear()
+
+        val intent = Intent(
+            this,
+            WalkieTalkieService::class.java
+        ).apply {
+            action = "walkie.SCAN_GROUPS"
+        }
+
+        startService(intent)
+
+        Toast.makeText(
+            this,
+            "Searching for nearby groups...",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun showScannedGroups() {
+
+        val names = discoveredGroups
+            .map { group ->
+                if (group.isLocked) {
+                    "${group.name} 🔒"
+                } else {
+                    group.name
+                }
+            }
+            .toMutableList()
+
+        names.add(0, "Public")
+
+        if (names.isEmpty()) {
+            Toast.makeText(
+                this,
+                "No groups found",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Nearby groups")
+            .setItems(names.toTypedArray()) { _, which ->
+
+                val selected = names[which]
+                    .replace(" 🔒", "")
+
+                if (selected == "Public") {
+                    joinGroup("Public", "")
+                } else {
+                    askGroupPassword(selected)
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun askGroupPassword(groupName: String) {
+
+        val input = EditText(this).apply {
+            hint = "Group password (if required)"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Join $groupName")
+            .setView(input)
+            .setPositiveButton("Join") { _, _ ->
+
+                val password = input.text.toString()
+
+                joinGroup(groupName, password)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showCreateGroupDialog() {
+
+        val layout = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(40, 12, 40, 0)
+        }
+
+        val nameInput = EditText(this).apply {
+            hint = "Group name"
+        }
+
+        val passwordInput = EditText(this).apply {
+            hint = "Password (optional)"
+        }
+
+        layout.addView(nameInput)
+        layout.addView(passwordInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Create group")
+            .setView(layout)
+            .setPositiveButton("Create") { _, _ ->
+
+                val name = nameInput.text.toString()
+                    .trim()
+                    .take(40)
+
+                val password = passwordInput.text.toString()
+
+                if (name.isBlank()) {
+
+                    Toast.makeText(
+                        this,
+                        "Enter a group name",
+                        Toast.LENGTH_SHORT
+                    ).show()
+
+                    return@setPositiveButton
+                }
+
+                ownedGroups.add(name)
+
+                groupPasswords[name] = password
+
+                joinGroup(name, password)
+
+                saveSettings()
+
+                Toast.makeText(
+                    this,
+                    "Group created on this device",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun joinGroup(
+        name: String,
+        password: String
+    ) {
+
+        currentGroup = name
+        currentPassword = password
+
+        setServiceGroup()
+
+        Toast.makeText(
+            this,
+            "Joined #$currentGroup",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun showCallsignDialog() {
+
+        val input = EditText(this).apply {
+            setText(callsign)
+            hint = "Your callsign"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Set callsign")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+
+                val newName = input.text.toString()
+                    .trim()
+                    .replace("|", "_")
+                    .take(30)
+
+                if (newName.isNotBlank()) {
+
+                    callsign = newName
+
+                    saveSettings()
+
+                    startWalkieService()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun addMessage(message: ChatMessage) {
+
+        adapter.addMessage(message)
+
+        rvMessages.scrollToPosition(
+            adapter.itemCount - 1
+        )
+
+        saveHistory()
+    }
+
+    private fun saveHistory() {
+
+        val array = JSONArray()
+
+        for (message in messages.takeLast(50)) {
+
+            val item = JSONObject().apply {
+
+                put("sender", message.sender)
+                put("text", message.text ?: "")
+                put("imagePath", message.imagePath ?: "")
+                put("timestamp", message.timestamp)
+            }
+
+            array.put(item)
+        }
+
+        preferences.edit()
+            .putString(HISTORY_KEY, array.toString())
+            .apply()
+    }
+
+    private fun loadHistory() {
+
+        val saved = preferences.getString(
+            HISTORY_KEY,
+            "[]"
+        ) ?: "[]"
+
+        try {
+
+            val array = JSONArray(saved)
+
+            val loaded = mutableListOf<ChatMessage>()
+
+            for (i in 0 until array.length()) {
+
+                val item = array.getJSONObject(i)
+
+                loaded.add(
+                    ChatMessage(
+                        sender = item.optString("sender"),
+                        text = item.optString("text").ifBlank {
+                            null
+                        },
+                        imagePath = item.optString("imagePath").ifBlank {
+                            null
+                        },
+                        timestamp = item.optLong(
+                            "timestamp",
+                            System.currentTimeMillis()
+                        )
+                    )
+                )
+            }
+
+            messages.clear()
+            messages.addAll(loaded.takeLast(50))
+
+            adapter.replaceAll(messages)
+
+        } catch (_: Exception) {
+        }
+    }
 
     private fun showImage(path: String) {
 
-        val image = android.widget.ImageView(this).apply {
+        val file = File(path)
+
+        if (!file.exists()) {
+            Toast.makeText(
+                this,
+                "Image file not found",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val imageView = android.widget.ImageView(this).apply {
 
             setImageBitmap(
                 BitmapFactory.decodeFile(path)
             )
 
             adjustViewBounds = true
+
+            setPadding(12, 12, 12, 12)
         }
 
         AlertDialog.Builder(this)
-            .setView(image)
+            .setView(imageView)
             .setPositiveButton("Close", null)
             .show()
     }
 
-    // Save last 50 messages locally
+    private fun deleteCurrentGroup() {
 
-    private fun saveHistory() {
-
-        val array = JSONArray()
-
-        messages.takeLast(50).forEach { msg ->
-
-            array.put(
-                JSONObject().apply {
-
-                    put("sender", msg.sender)
-
-                    put("text", msg.text ?: "")
-
-                    put("image", msg.imagePath ?: "")
-
-                    put("time", msg.timestamp)
-                }
-            )
-        }
-
-        prefs.edit()
-            .putString(
-                "history_$currentGroup",
-                array.toString()
-            )
-            .apply()
-    }
-
-    // Load saved messages
-
-    private fun loadHistory(
-        showToast: Boolean = false
-    ) {
-
-        val raw = prefs.getString(
-            "history_$currentGroup",
-            null
-        )
-
-        val restored = mutableListOf<ChatMessage>()
-
-        if (raw != null) {
-
-            try {
-
-                val array = JSONArray(raw)
-
-                for (i in 0 until array.length()) {
-
-                    val item = array.getJSONObject(i)
-
-                    restored.add(
-                        ChatMessage(
-                            item.optString("sender"),
-
-                            item.optString("text")
-                                .ifBlank { null },
-
-                            item.optString("image")
-                                .ifBlank { null },
-
-                            item.optLong("time")
-                        )
-                    )
-                }
-
-            } catch (e: Exception) {
-
-                Log.w(
-                    "HotspotWalkie",
-                    "History parse failed",
-                    e
-                )
-            }
-        }
-
-        messages.clear()
-
-        messages.addAll(
-            restored.takeLast(50)
-        )
-
-        if (::adapter.isInitialized) {
-
-            adapter.replaceAll(messages)
-        }
-
-        if (showToast) {
+        if (currentGroup == "Public") {
 
             Toast.makeText(
                 this,
-                "${messages.size} saved messages loaded",
+                "Public group cannot be deleted",
                 Toast.LENGTH_SHORT
             ).show()
+
+            return
+        }
+
+        if (!ownedGroups.contains(currentGroup)) {
+
+            Toast.makeText(
+                this,
+                "Only the group creator can delete this local group",
+                Toast.LENGTH_LONG
+            ).show()
+
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Delete group?")
+            .setMessage(
+                "Delete this group from this device?"
+            )
+            .setPositiveButton("Delete") { _, _ ->
+
+                ownedGroups.remove(currentGroup)
+                groupPasswords.remove(currentGroup)
+
+                currentGroup = "Public"
+                currentPassword = ""
+
+                setServiceGroup()
+                saveSettings()
+
+                Toast.makeText(
+                    this,
+                    "Local group removed",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    override fun onBackPressed() {
+
+        if (currentGroup != "Public") {
+
+            AlertDialog.Builder(this)
+                .setTitle("Group options")
+                .setItems(
+                    arrayOf(
+                        "Return to Public",
+                        "Delete my group",
+                        "Cancel"
+                    )
+                ) { _, which ->
+
+                    when (which) {
+
+                        0 -> joinGroup("Public", "")
+
+                        1 -> deleteCurrentGroup()
+                    }
+                }
+                .show()
+
+        } else {
+
+            super.onBackPressed()
         }
     }
 
-    // Stop engine
+    override fun onPause() {
+        releasePtt()
+        super.onPause()
+    }
 
     override fun onDestroy() {
 
-        if (::engine.isInitialized) {
-            engine.stop()
+        releasePtt()
+
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(serviceReceiver)
+            } catch (_: Exception) {
+            }
+
+            receiverRegistered = false
         }
+
+        // Do not stop the service here.
+        // The foreground service keeps the audio engine running.
 
         super.onDestroy()
     }
