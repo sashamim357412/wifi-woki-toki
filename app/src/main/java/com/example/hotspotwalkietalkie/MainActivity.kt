@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
+import android.widget.ImageButton
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
@@ -56,7 +57,7 @@ class MainActivity : Activity() {
     private lateinit var btnCreateGroup: Button
     private lateinit var btnSetCallsign: Button
     private lateinit var btnSendText: Button
-    private lateinit var btnSendImage: Button
+    private lateinit var btnSendImage: ImageButton
     private lateinit var btnPtt: Button
     private lateinit var etMessage: EditText
 
